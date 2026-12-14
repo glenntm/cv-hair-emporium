@@ -37,6 +37,12 @@
         </div>
         <ul class="cs-card-group">
             {% if request.args.get('filter', 'upcoming') == 'upcoming' %}
+                {% if total_pages_upcoming == 0 %}
+                    <li class="cs-empty">
+                        <p class="cs-empty-text">No upcoming appointments</p>
+                        <a href="https://cal.com/glenn-telus-mensah-8tzm3m" target="_blank" rel="noopener noreferrer" class="cs-button-solid">Book Now</a>
+                    </li>
+                {% endif %}
                 {% for event in upcoming_events %}
                     <li class="cs-item">
                         <span class="cs-date">
@@ -84,6 +90,8 @@
     
 
     <!-- Pagination Controls -->
+    {% set showing_upcoming = request.args.get('filter', 'upcoming') == 'upcoming' %}
+    {% if (showing_upcoming and total_pages_upcoming > 0) or (not showing_upcoming and total_pages_past > 0) %}
     <div class="pagination"> 
         <div class="pagination-container">
             {% if request.args.get('filter', 'upcoming') == 'upcoming' %}
@@ -105,5 +113,6 @@
             {% endif %}
         </div>
     </div>
+    {% endif %}
 </section>
 {% endblock %}

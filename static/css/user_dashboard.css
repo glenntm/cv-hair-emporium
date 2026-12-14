@@ -213,6 +213,34 @@
     #events-1650 .cs-button-solid:hover:before {
       width: 100%;
     }
+    #events-1650 .cs-empty {
+      list-style: none;
+      width: 100%;
+      box-sizing: border-box;
+      background-color: #f7f7f7;
+      padding: clamp(2rem, 5vw, 3rem) 1.5rem;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 1.25rem;
+      text-align: center;
+    }
+    #events-1650 .cs-empty-text {
+      margin: 0;
+      max-width: 24rem;
+      font-size: 1rem;
+      font-weight: 400;
+      line-height: 1.5;
+      color: #1a1a1a;
+    }
+    #events-1650 .cs-empty .cs-button-solid {
+      min-width: 12.5rem;
+      border-radius: 0.25rem;
+    }
+    #events-1650 .cs-empty .cs-button-solid:before {
+      background: #1a1a1a;
+      border-radius: 0.25rem;
+    }
   }
   /* Tablet - 768px */
   @media only screen and (min-width: 48rem) {
