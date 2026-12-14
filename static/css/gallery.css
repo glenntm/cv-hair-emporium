@@ -97,6 +97,13 @@
     margin: 0;
 }
 
+.gallery-image-error {
+    color: #e74c3c;
+    margin: 0;
+    padding: 2rem;
+    text-align: center;
+}
+
 /* Error State */
 .gallery-error {
     text-align: center;

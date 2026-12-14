@@ -1,4 +1,4 @@
-from flask import Flask, render_template, request, redirect, url_for, flash, session, get_flashed_messages, jsonify  
+from flask import Flask, render_template, request, redirect, url_for, flash, session, get_flashed_messages, jsonify, Response  
 from flask_sqlalchemy import SQLAlchemy 
 from flask_migrate import Migrate
 from flask_login import login_user, LoginManager, login_required, logout_user, current_user
@@ -629,160 +629,159 @@ def dropbox_callback():
         <a href="/dropbox-auth">Try Again</a>
         ''', 500
 
-# Cache for temporary links with expiration tracking
-# Format: {path: {'url': link, 'expires_at': datetime}}
-_temp_link_cache = {}
+GALLERY_FOLDER = '/Mobile Uploads'
+_dbx_client = None
+_thumb_cache = {}
+_THUMB_CACHE_MAX = 80
+_THUMB_SIZES = {
+    'card': 'w1024h768',
+    'full': 'w2048h1536',
+}
 
-@app.route('/api/gallery-images')
-@app.route('/api/gallery-images/<int:page>')
-@app.route('/api/gallery-images/<int:page>/<int:per_page>')
-def get_gallery_images(page=1, per_page=20):
-    """Fetch images from Dropbox folder and return as JSON"""
-    try:
-        # Initialize Dropbox client with access token
-        # Try environment variable first (for production), then fall back to secret.py (for local dev)
-        access_token = os.getenv('DROPBOX_ACCESS_TOKEN')
-        token_source = "environment variable"
-        
-        if not access_token:
-            try:
-                from secret import dropbox_access_token
-                access_token = dropbox_access_token
-                token_source = "secret.py file"
-            except ImportError:
-                error_msg = 'Dropbox access token not configured. Set DROPBOX_ACCESS_TOKEN environment variable or add to secret.py'
-                print(f"❌ {error_msg}")
-                return jsonify({'error': error_msg}), 500
-        
-        if not access_token or access_token == 'your_dropbox_access_token_here' or len(access_token.strip()) == 0:
-            error_msg = 'Please configure your Dropbox access token. Token is missing or empty.'
-            print(f"❌ {error_msg}")
-            return jsonify({'error': error_msg}), 500
-        
-        # Validate token format (Dropbox tokens typically start with specific patterns)
-        if len(access_token) < 20:
-            error_msg = 'Dropbox access token appears to be invalid (too short).'
-            print(f"❌ {error_msg}")
-            return jsonify({'error': error_msg}), 500
-        
-        # Initialize Dropbox client with verbose output
-        print(f"📡 Connecting to Dropbox...")
-        print(f"   Token source: {token_source}")
-        print(f"   Token length: {len(access_token)} characters")
-        print(f"   Token preview: {access_token[:20]}...{access_token[-10:] if len(access_token) > 30 else ''}")
-        # Additional debug: check if token matches expected length
-        if len(access_token) != 1309:
-            print(f"   ⚠️  WARNING: Token length is {len(access_token)}, expected 1309 characters!")
-        
-        # Check if we have refresh token credentials for automatic refresh
-        refresh_token = os.getenv('DROPBOX_REFRESH_TOKEN')
-        app_key = os.getenv('DROPBOX_APP_KEY')
-        app_secret = os.getenv('DROPBOX_APP_SECRET')
-        
-        # Fallback to secret.py for local dev
-        if not refresh_token:
-            try:
-                from secret import dropbox_refresh_token
-                refresh_token = dropbox_refresh_token
-            except (ImportError, AttributeError):
-                pass
-        
-        if not app_key:
-            try:
-                from secret import dropbox_app_key
-                app_key = dropbox_app_key
-            except (ImportError, AttributeError):
-                pass
-        
-        if not app_secret:
-            try:
-                from secret import dropbox_app_secret
-                app_secret = dropbox_app_secret
-            except (ImportError, AttributeError):
-                pass
-        
-        # Debug: Log what credentials we have
-        print(f"   Refresh token available: {'Yes' if refresh_token else 'No'}")
-        print(f"   App key available: {'Yes' if app_key else 'No'}")
-        print(f"   App secret available: {'Yes' if app_secret else 'No'}")
-        
+def _is_gallery_image_path(path):
+    """Only files inside the gallery folder, with an image extension."""
+    if not isinstance(path, str) or '\x00' in path:
+        return False
+    parts = path.split('/')
+    if any(part in ('', '..') for part in parts[1:]):
+        return False
+    lowered = path.lower()
+    if not lowered.startswith(GALLERY_FOLDER.lower() + '/'):
+        return False
+    return lowered.endswith(('.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.tif', '.tiff'))
+
+def get_dropbox_client():
+    """Return (client, error_response). error_response is a Flask response tuple."""
+    global _dbx_client
+    if _dbx_client is not None:
+        return _dbx_client, None
+
+    access_token = os.getenv('DROPBOX_ACCESS_TOKEN')
+    token_source = "environment variable"
+
+    if not access_token:
         try:
-            # If we have refresh token credentials, pass them to enable auto-refresh
-            if refresh_token and app_key and app_secret:
-                print(f"   Using Dropbox client with refresh token support...")
-                dbx = dropbox.Dropbox(
-                    oauth2_access_token=access_token,
-                    oauth2_refresh_token=refresh_token,
-                    app_key=app_key,
-                    app_secret=app_secret
+            from secret import dropbox_access_token
+            access_token = dropbox_access_token
+            token_source = "secret.py file"
+        except ImportError:
+            error_msg = 'Dropbox access token not configured. Set DROPBOX_ACCESS_TOKEN environment variable or add to secret.py'
+            print(f"❌ {error_msg}")
+            return None, (jsonify({'error': error_msg}), 500)
+
+    if not access_token or access_token == 'your_dropbox_access_token_here' or len(access_token.strip()) == 0:
+        error_msg = 'Please configure your Dropbox access token. Token is missing or empty.'
+        print(f"❌ {error_msg}")
+        return None, (jsonify({'error': error_msg}), 500)
+
+    if len(access_token) < 20:
+        error_msg = 'Dropbox access token appears to be invalid (too short).'
+        print(f"❌ {error_msg}")
+        return None, (jsonify({'error': error_msg}), 500)
+
+    print(f"📡 Connecting to Dropbox...")
+    print(f"   Token source: {token_source}")
+    print(f"   Token length: {len(access_token)} characters")
+    print(f"   Token preview: {access_token[:20]}...{access_token[-10:] if len(access_token) > 30 else ''}")
+    if len(access_token) != 1309:
+        print(f"   ⚠️  WARNING: Token length is {len(access_token)}, expected 1309 characters!")
+
+    refresh_token = os.getenv('DROPBOX_REFRESH_TOKEN')
+    app_key = os.getenv('DROPBOX_APP_KEY')
+    app_secret = os.getenv('DROPBOX_APP_SECRET')
+
+    if not refresh_token:
+        try:
+            from secret import dropbox_refresh_token
+            refresh_token = dropbox_refresh_token
+        except (ImportError, AttributeError):
+            pass
+
+    if not app_key:
+        try:
+            from secret import dropbox_app_key
+            app_key = dropbox_app_key
+        except (ImportError, AttributeError):
+            pass
+
+    if not app_secret:
+        try:
+            from secret import dropbox_app_secret
+            app_secret = dropbox_app_secret
+        except (ImportError, AttributeError):
+            pass
+
+    print(f"   Refresh token available: {'Yes' if refresh_token else 'No'}")
+    print(f"   App key available: {'Yes' if app_key else 'No'}")
+    print(f"   App secret available: {'Yes' if app_secret else 'No'}")
+
+    try:
+        if refresh_token and app_key and app_secret:
+            print(f"   Using Dropbox client with refresh token support...")
+            dbx = dropbox.Dropbox(
+                oauth2_access_token=access_token,
+                oauth2_refresh_token=refresh_token,
+                app_key=app_key,
+                app_secret=app_secret
+            )
+        else:
+            print(f"   Using Dropbox client with access token only (no refresh support)...")
+            dbx = dropbox.Dropbox(access_token)
+
+        print(f"   Verifying token...")
+        account = dbx.users_get_current_account()
+        print(f"✅ Connected to Dropbox as: {account.name.display_name}")
+        print(f"   Account email: {account.email}")
+    except dropbox.exceptions.AuthError as auth_err:
+        error_detail = str(auth_err)
+        print(f"❌ Authentication failed: {error_detail}")
+
+        if refresh_token and app_key and app_secret and 'expired_access_token' in error_detail:
+            print(f"   🔄 Attempting to refresh access token...")
+            try:
+                refresh_response = requests.post(
+                    'https://api.dropbox.com/oauth2/token',
+                    data={
+                        'grant_type': 'refresh_token',
+                        'refresh_token': refresh_token,
+                        'client_id': app_key,
+                        'client_secret': app_secret
+                    }
                 )
-            else:
-                # Fallback to access token only (no auto-refresh)
-                print(f"   Using Dropbox client with access token only (no refresh support)...")
-                dbx = dropbox.Dropbox(access_token)
-            
-            # Verify token is valid
-            print(f"   Verifying token...")
-            account = dbx.users_get_current_account()
-            print(f"✅ Connected to Dropbox as: {account.name.display_name}")
-            print(f"   Account email: {account.email}")
-        except dropbox.exceptions.AuthError as auth_err:
-            error_detail = str(auth_err)
-            print(f"❌ Authentication failed: {error_detail}")
-            
-            # Try to refresh token if we have refresh token credentials
-            if refresh_token and app_key and app_secret and 'expired_access_token' in error_detail:
-                print(f"   🔄 Attempting to refresh access token...")
-                try:
-                    # Refresh the access token
-                    refresh_response = requests.post(
-                        'https://api.dropbox.com/oauth2/token',
-                        data={
-                            'grant_type': 'refresh_token',
-                            'refresh_token': refresh_token,
-                            'client_id': app_key,
-                            'client_secret': app_secret
-                        }
+
+                if refresh_response.status_code == 200:
+                    new_token_data = refresh_response.json()
+                    new_access_token = new_token_data.get('access_token')
+                    new_refresh_token = new_token_data.get('refresh_token') or refresh_token
+                    print(f"   ✅ Successfully refreshed access token!")
+                    dbx = dropbox.Dropbox(
+                        oauth2_access_token=new_access_token,
+                        oauth2_refresh_token=new_refresh_token,
+                        app_key=app_key,
+                        app_secret=app_secret
                     )
-                    
-                    if refresh_response.status_code == 200:
-                        new_token_data = refresh_response.json()
-                        new_access_token = new_token_data.get('access_token')
-                        # Refresh token might be updated, use new one if provided, otherwise keep the old one
-                        new_refresh_token = new_token_data.get('refresh_token') or refresh_token
-                        print(f"   ✅ Successfully refreshed access token!")
-                        
-                        # Update the token and retry with refresh token support
-                        access_token = new_access_token
-                        dbx = dropbox.Dropbox(
-                            oauth2_access_token=new_access_token,
-                            oauth2_refresh_token=new_refresh_token,
-                            app_key=app_key,
-                            app_secret=app_secret
-                        )
-                        account = dbx.users_get_current_account()
-                        print(f"✅ Connected to Dropbox as: {account.name.display_name}")
-                        print(f"   ⚠️  NOTE: New token generated. Consider updating DROPBOX_ACCESS_TOKEN in Railway with new token (optional - refresh will work automatically).")
-                        print(f"   New token preview: {new_access_token[:20]}...{new_access_token[-10:]}")
-                    else:
-                        print(f"   ❌ Failed to refresh token: {refresh_response.text}")
-                        return jsonify({'error': 'Dropbox token expired and refresh failed. Please generate a new access token.'}), 500
-                except Exception as refresh_err:
-                    print(f"   ❌ Error refreshing token: {refresh_err}")
-                    return jsonify({'error': 'Dropbox token expired. Please generate a new access token from https://www.dropbox.com/developers/apps'}), 500
-            else:
-                # No refresh token available, return error with helpful message
-                if 'expired_access_token' in error_detail:
-                    missing_vars = []
-                    if not refresh_token:
-                        missing_vars.append('DROPBOX_REFRESH_TOKEN')
-                    if not app_key:
-                        missing_vars.append('DROPBOX_APP_KEY')
-                    if not app_secret:
-                        missing_vars.append('DROPBOX_APP_SECRET')
-                    
-                    if missing_vars:
-                        error_msg = f'''Dropbox access token has expired and cannot be refreshed because the following Railway environment variables are missing: {', '.join(missing_vars)}. 
+                    account = dbx.users_get_current_account()
+                    print(f"✅ Connected to Dropbox as: {account.name.display_name}")
+                    print(f"   ⚠️  NOTE: New token generated. Consider updating DROPBOX_ACCESS_TOKEN in Railway with new token (optional - refresh will work automatically).")
+                    print(f"   New token preview: {new_access_token[:20]}...{new_access_token[-10:]}")
+                else:
+                    print(f"   ❌ Failed to refresh token: {refresh_response.text}")
+                    return None, (jsonify({'error': 'Dropbox token expired and refresh failed. Please generate a new access token.'}), 500)
+            except Exception as refresh_err:
+                print(f"   ❌ Error refreshing token: {refresh_err}")
+                return None, (jsonify({'error': 'Dropbox token expired. Please generate a new access token from https://www.dropbox.com/developers/apps'}), 500)
+        else:
+            if 'expired_access_token' in error_detail:
+                missing_vars = []
+                if not refresh_token:
+                    missing_vars.append('DROPBOX_REFRESH_TOKEN')
+                if not app_key:
+                    missing_vars.append('DROPBOX_APP_KEY')
+                if not app_secret:
+                    missing_vars.append('DROPBOX_APP_SECRET')
+
+                if missing_vars:
+                    error_msg = f'''Dropbox access token has expired and cannot be refreshed because the following Railway environment variables are missing: {', '.join(missing_vars)}. 
 
 Please add these variables to your Railway project:
 1. Go to your Railway project → Variables tab
@@ -790,15 +789,36 @@ Please add these variables to your Railway project:
 3. Redeploy your application
 
 You can get these values from your secret.py file or regenerate them using the /dropbox-auth endpoint.'''
-                    else:
-                        error_msg = 'Dropbox access token has expired. Please check your refresh token credentials.'
                 else:
-                    error_msg = f'Dropbox authentication failed: {error_detail}'
-                return jsonify({'error': error_msg}), 500
-        
+                    error_msg = 'Dropbox access token has expired. Please check your refresh token credentials.'
+            else:
+                error_msg = f'Dropbox authentication failed: {error_detail}'
+            return None, (jsonify({'error': error_msg}), 500)
+
+    _dbx_client = dbx
+    return dbx, None
+
+def _remember_thumb(key, data):
+    _thumb_cache[key] = {
+        'bytes': data,
+        'expires_at': datetime.now(timezone.utc) + timedelta(hours=6),
+    }
+    while len(_thumb_cache) > _THUMB_CACHE_MAX:
+        _thumb_cache.pop(next(iter(_thumb_cache)))
+
+@app.route('/api/gallery-images')
+@app.route('/api/gallery-images/<int:page>')
+@app.route('/api/gallery-images/<int:page>/<int:per_page>')
+def get_gallery_images(page=1, per_page=20):
+    """Fetch images from Dropbox folder and return as JSON"""
+    try:
+        dbx, auth_error = get_dropbox_client()
+        if auth_error:
+            return auth_error
+
         # List files in your Dropbox folder
         # Your folder: Mobile Uploads
-        folder_path = '/Mobile Uploads'
+        folder_path = GALLERY_FOLDER
         
         print(f"📁 Attempting to list folder: {folder_path}")
         try:
@@ -841,47 +861,20 @@ You can get these values from your secret.py file or regenerate them using the /
         
         print(f"📊 Found {total_images} images. Showing page {page} (images {start_idx+1} to {end_idx})")
         
-        # Only process images for current page
+        # Phone browsers cannot decode the original camera files (often wider
+        # than 4096px). Point the gallery at resized copies served by this app.
         all_images = []
-        current_time = datetime.now(timezone.utc)
-        
         for entry in image_entries[start_idx:end_idx]:
-            # Get temporary direct link (this works reliably)
-            cache_key = entry.path_display
-            image_url = None
-            
-            # Check if we have a cached link that's still valid
-            if cache_key in _temp_link_cache:
-                cached_data = _temp_link_cache[cache_key]
-                # Check if link is still valid (refresh if less than 30 minutes until expiration)
-                if cached_data['expires_at'] > current_time + timedelta(minutes=30):
-                    image_url = cached_data['url']
-                    print(f"   ✓ Using cached link for {entry.name} (expires in {(cached_data['expires_at'] - current_time).total_seconds() / 3600:.1f}h)")
-                else:
-                    # Link is about to expire or expired, remove from cache
-                    print(f"   ⚠️  Cached link for {entry.name} expired or expiring soon, refreshing...")
-                    del _temp_link_cache[cache_key]
-            
-            # If no valid cached link, get a new one
-            if not image_url:
-                try:
-                    # Get temporary direct link
-                    temp_link_result = dbx.files_get_temporary_link(entry.path_display)
-                    image_url = temp_link_result.link
-                    # Cache it with expiration time (Dropbox links expire after 4 hours)
-                    expires_at = current_time + timedelta(hours=3, minutes=50)  # Refresh 10 min before 4h expiration
-                    _temp_link_cache[cache_key] = {
-                        'url': image_url,
-                        'expires_at': expires_at
-                    }
-                    print(f"   ✓ Generated new link for {entry.name} (valid until {expires_at.strftime('%H:%M:%S')} UTC)")
-                except Exception as e:
-                    print(f"⚠️  Failed to get temporary link for {entry.name}: {e}")
-                    continue
-            
+            image_path = entry.path_display or entry.path_lower
+            if not _is_gallery_image_path(image_path):
+                continue
+            card_url = url_for('gallery_thumb', path=image_path, size='card')
+            full_url = url_for('gallery_thumb', path=image_path, size='full')
             all_images.append({
                 'name': entry.name,
-                'url': image_url,
+                'url': card_url,
+                'thumb_url': card_url,
+                'full_url': full_url,
                 'size': entry.size,
                 'modified': entry.server_modified.isoformat() if entry.server_modified else None
             })
@@ -927,6 +920,55 @@ You can get these values from your secret.py file or regenerate them using the /
         import traceback
         traceback.print_exc()
         return jsonify({'error': f'Failed to fetch images: {error_msg}'}), 500
+
+@app.route('/api/gallery-thumb')
+def gallery_thumb():
+    """JPEG small enough for a phone. size=card for the grid, size=full for a tap."""
+    global _dbx_client
+    image_path = request.args.get('path', '')
+    size_name = request.args.get('size', 'card')
+    if size_name not in _THUMB_SIZES or not _is_gallery_image_path(image_path):
+        return 'Not found', 404
+
+    cache_key = (image_path, size_name)
+    cached = _thumb_cache.get(cache_key)
+    now = datetime.now(timezone.utc)
+    if cached and cached['expires_at'] > now:
+        return Response(cached['bytes'], mimetype='image/jpeg', headers={
+            'Cache-Control': 'public, max-age=86400',
+        })
+
+    dbx, auth_error = get_dropbox_client()
+    if auth_error:
+        return auth_error
+
+    size = getattr(dropbox.files.ThumbnailSize, _THUMB_SIZES[size_name])
+    try:
+        _metadata, thumb_response = dbx.files_get_thumbnail(
+            image_path,
+            format=dropbox.files.ThumbnailFormat.jpeg,
+            size=size,
+            mode=dropbox.files.ThumbnailMode.bestfit,
+        )
+        try:
+            data = thumb_response.content
+        finally:
+            thumb_response.close()
+    except dropbox.exceptions.AuthError:
+        _dbx_client = None
+        print(f"⚠️  Dropbox auth failed while thumbnailing {image_path}")
+        return 'Not found', 404
+    except Exception as e:
+        print(f"⚠️  Failed to thumbnail {image_path}: {e}")
+        return 'Not found', 404
+
+    if not data:
+        return 'Not found', 404
+
+    _remember_thumb(cache_key, data)
+    return Response(data, mimetype='image/jpeg', headers={
+        'Cache-Control': 'public, max-age=86400',
+    })
 
 @app.route('/reviews', methods=['GET', 'POST'])
 def reviews_page():

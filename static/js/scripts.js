@@ -148,6 +148,43 @@ function onSuccess(googleUser) {
   }
   
   
+  function createGalleryItem(image) {
+    const galleryItem = document.createElement('div');
+    galleryItem.className = 'gallery-item';
+
+    const img = document.createElement('img');
+    img.src = image.thumb_url || image.url;
+    img.alt = image.name;
+    img.width = 1024;
+    img.height = 768;
+    img.loading = 'lazy';
+    img.decoding = 'async';
+
+    const overlay = document.createElement('div');
+    overlay.className = 'image-overlay';
+    const name = document.createElement('p');
+    name.className = 'image-name';
+    name.textContent = image.name;
+    overlay.appendChild(name);
+    galleryItem.append(img, overlay);
+
+    img.addEventListener('error', function() {
+      const message = document.createElement('p');
+      message.className = 'gallery-image-error';
+      message.textContent = 'Failed to load image';
+      galleryItem.replaceChildren(message);
+    });
+
+    const fullUrl = image.full_url || image.url;
+    galleryItem.addEventListener('click', function() {
+      if (galleryItem.querySelector('img')) {
+        window.open(fullUrl, '_blank');
+      }
+    });
+
+    return galleryItem;
+  }
+
   // Custom Dropbox Gallery
   function loadCustomGallery() {
     console.log('loadCustomGallery called');
@@ -187,35 +224,8 @@ function onSuccess(googleUser) {
         console.log(`Total images returned from API: ${data.images.length}`);
         console.log(`Pagination info:`, data.pagination);
         
-        // Show all images returned (all 20)
         data.images.forEach(image => {
-          const galleryItem = document.createElement('div');
-          galleryItem.className = 'gallery-item';
-          
-          galleryItem.innerHTML = `
-            <img src="${image.url}" alt="${image.name}" loading="lazy" style="opacity: 0; transition: opacity 0.3s ease;">
-            <div class="image-overlay">
-              <p class="image-name">${image.name}</p>
-            </div>
-          `;
-          
-          // Add fade-in effect when image loads
-          const img = galleryItem.querySelector('img');
-          img.onload = function() {
-            this.style.opacity = '1';
-          };
-          img.onerror = function() {
-            this.style.opacity = '0';
-            this.parentNode.innerHTML = '<p style="color: #e74c3c; padding: 2rem;">Failed to load image</p>';
-          };
-          
-          // Add click to open full size
-          galleryItem.addEventListener('click', function() {
-            const fullImageUrl = image.full_url || image.url;
-            window.open(fullImageUrl, '_blank');
-          });
-          
-          galleryGrid.appendChild(galleryItem);
+          galleryGrid.appendChild(createGalleryItem(image));
         });
         
         // Show Load More button if there are more pages
@@ -237,26 +247,7 @@ function onSuccess(googleUser) {
               .then(nextData => {
                 // Append new images
                 nextData.images.forEach(image => {
-                  const galleryItem = document.createElement('div');
-                  galleryItem.className = 'gallery-item';
-                  
-                  galleryItem.innerHTML = `
-                    <img src="${image.url}" alt="${image.name}" loading="lazy" style="opacity: 0; transition: opacity 0.3s ease;">
-                    <div class="image-overlay">
-                      <p class="image-name">${image.name}</p>
-                    </div>
-                  `;
-                  
-                  const img = galleryItem.querySelector('img');
-                  img.onload = function() {
-                    this.style.opacity = '1';
-                  };
-                  
-                  galleryItem.addEventListener('click', function() {
-                    window.open(image.url, '_blank');
-                  });
-                  
-                  galleryGrid.appendChild(galleryItem);
+                  galleryGrid.appendChild(createGalleryItem(image));
                 });
                 
                 // Update or remove button
