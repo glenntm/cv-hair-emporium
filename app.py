@@ -147,6 +147,12 @@ else:
     print(f"Connecting to: postgresql://{db_user}:***@{db_host}:{db_port}/{db_name}")
     app.config['SQLALCHEMY_DATABASE_URI'] = f'postgresql://{db_user}:{db_password}@{db_host}:{db_port}/{db_name}'
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+# Railway closes idle Postgres SSL connections. Check the connection before
+# using it, and recycle it before the server drops it.
+app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {
+    'pool_pre_ping': True,
+    'pool_recycle': 280,
+}
 
 connect_db(app)
 
@@ -362,8 +368,12 @@ def resetPasswordConfirmation():
 
 @app.route('/')
 def home():
-    recent_reviews = Review.query.order_by(Review.updated_at.desc()).limit(3).all()
-
+    try:
+        recent_reviews = Review.query.order_by(Review.updated_at.desc()).limit(3).all()
+    except Exception as e:
+        db.session.rollback()
+        print(f"❌ Could not load recent reviews: {e}")
+        recent_reviews = []
 
     return render_template('home.html', cal_url = response.text, recent_reviews=recent_reviews)
 
@@ -656,74 +666,62 @@ def get_dropbox_client():
     if _dbx_client is not None:
         return _dbx_client, None
 
-    access_token = os.getenv('DROPBOX_ACCESS_TOKEN')
-    token_source = "environment variable"
+    def clean(value):
+        if not value:
+            return None
+        value = str(value).strip().strip('"').strip("'")
+        return value or None
 
-    if not access_token:
+    access_token = clean(os.getenv('DROPBOX_ACCESS_TOKEN'))
+    refresh_token = clean(os.getenv('DROPBOX_REFRESH_TOKEN'))
+    app_key = clean(os.getenv('DROPBOX_APP_KEY'))
+    app_secret = clean(os.getenv('DROPBOX_APP_SECRET'))
+
+    if not access_token or not refresh_token or not app_key or not app_secret:
         try:
-            from secret import dropbox_access_token
-            access_token = dropbox_access_token
-            token_source = "secret.py file"
+            import secret as local_secrets
         except ImportError:
-            error_msg = 'Dropbox access token not configured. Set DROPBOX_ACCESS_TOKEN environment variable or add to secret.py'
-            print(f"❌ {error_msg}")
-            return None, (jsonify({'error': error_msg}), 500)
+            local_secrets = None
+        if local_secrets is not None:
+            if not access_token:
+                access_token = clean(getattr(local_secrets, 'dropbox_access_token', None))
+            if not refresh_token:
+                refresh_token = clean(getattr(local_secrets, 'dropbox_refresh_token', None))
+            if not app_key:
+                app_key = clean(getattr(local_secrets, 'dropbox_app_key', None))
+            if not app_secret:
+                app_secret = clean(getattr(local_secrets, 'dropbox_app_secret', None))
 
-    if not access_token or access_token == 'your_dropbox_access_token_here' or len(access_token.strip()) == 0:
-        error_msg = 'Please configure your Dropbox access token. Token is missing or empty.'
-        print(f"❌ {error_msg}")
-        return None, (jsonify({'error': error_msg}), 500)
-
-    if len(access_token) < 20:
-        error_msg = 'Dropbox access token appears to be invalid (too short).'
-        print(f"❌ {error_msg}")
-        return None, (jsonify({'error': error_msg}), 500)
+    if access_token == 'your_dropbox_access_token_here':
+        access_token = None
 
     print(f"📡 Connecting to Dropbox...")
-    print(f"   Token source: {token_source}")
-    print(f"   Token length: {len(access_token)} characters")
-    print(f"   Token preview: {access_token[:20]}...{access_token[-10:] if len(access_token) > 30 else ''}")
-    if len(access_token) != 1309:
-        print(f"   ⚠️  WARNING: Token length is {len(access_token)}, expected 1309 characters!")
-
-    refresh_token = os.getenv('DROPBOX_REFRESH_TOKEN')
-    app_key = os.getenv('DROPBOX_APP_KEY')
-    app_secret = os.getenv('DROPBOX_APP_SECRET')
-
-    if not refresh_token:
-        try:
-            from secret import dropbox_refresh_token
-            refresh_token = dropbox_refresh_token
-        except (ImportError, AttributeError):
-            pass
-
-    if not app_key:
-        try:
-            from secret import dropbox_app_key
-            app_key = dropbox_app_key
-        except (ImportError, AttributeError):
-            pass
-
-    if not app_secret:
-        try:
-            from secret import dropbox_app_secret
-            app_secret = dropbox_app_secret
-        except (ImportError, AttributeError):
-            pass
-
+    print(f"   Access token available: {'Yes' if access_token else 'No'}")
     print(f"   Refresh token available: {'Yes' if refresh_token else 'No'}")
     print(f"   App key available: {'Yes' if app_key else 'No'}")
     print(f"   App secret available: {'Yes' if app_secret else 'No'}")
 
+    if not (refresh_token and app_key and app_secret) and not access_token:
+        error_msg = 'Dropbox access token not configured. Set DROPBOX_ACCESS_TOKEN, or set DROPBOX_REFRESH_TOKEN, DROPBOX_APP_KEY, and DROPBOX_APP_SECRET.'
+        print(f"❌ {error_msg}")
+        return None, (jsonify({'error': error_msg}), 500)
+
+    if access_token and len(access_token) < 20 and not (refresh_token and app_key and app_secret):
+        error_msg = 'Dropbox access token appears to be invalid (too short).'
+        print(f"❌ {error_msg}")
+        return None, (jsonify({'error': error_msg}), 500)
+
     try:
         if refresh_token and app_key and app_secret:
             print(f"   Using Dropbox client with refresh token support...")
-            dbx = dropbox.Dropbox(
-                oauth2_access_token=access_token,
-                oauth2_refresh_token=refresh_token,
-                app_key=app_key,
-                app_secret=app_secret
-            )
+            client_kwargs = {
+                'oauth2_refresh_token': refresh_token,
+                'app_key': app_key,
+                'app_secret': app_secret,
+            }
+            if access_token:
+                client_kwargs['oauth2_access_token'] = access_token
+            dbx = dropbox.Dropbox(**client_kwargs)
         else:
             print(f"   Using Dropbox client with access token only (no refresh support)...")
             dbx = dropbox.Dropbox(access_token)
